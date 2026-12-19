@@ -21,7 +21,7 @@ const SRC = path.resolve(here, "..");
 const OUT = path.resolve(SRC, "..", "grabpost-firefox");
 const ZIP_DIR = path.resolve(SRC, "..", "outputs");
 
-const EXCLUDE = new Set([".git", "tools", "keys", "node_modules", "docs", ".DS_Store", ".gitignore"]);
+const EXCLUDE = new Set([".git", "tools", "keys", "node_modules", "docs", ".DS_Store", ".gitignore", "CLAUDE.md"]);
 
 fs.rmSync(OUT, { recursive: true, force: true });
 fs.cpSync(SRC, OUT, { recursive: true, filter: (p) => !EXCLUDE.has(path.basename(p)) });

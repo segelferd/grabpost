@@ -13,7 +13,7 @@
 import { build } from "esbuild";
 import fs from "node:fs";
 import path from "node:path";
-import { execSync } from "node:child_process";
+import { execFileSync, execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -74,5 +74,12 @@ fs.mkdirSync(ZIP_DIR, { recursive: true });
 const zipPath = path.join(ZIP_DIR, `grabpost-firefox-v${manifest.version}.zip`);
 fs.rmSync(zipPath, { force: true });
 // Firefox paketi: manifest.json ZIP'in KÖKÜNDE olmalı (klasörsüz).
-execSync(`cd "${OUT}" && zip -qr "${zipPath}" . -x "*.DS_Store"`);
+if (process.platform === "win32") {
+  // Windows'ta zip komutu yok; sistemle gelen tar.exe (bsdtar) yolları "/" ile yazar.
+  // PowerShell Compress-Archive kullanılmaz: ters eğik çizgi yazabilir, AMO reddeder.
+  const tar = path.join(process.env.SystemRoot, "System32", "tar.exe");
+  execFileSync(tar, ["-a", "-cf", zipPath, "-C", OUT, ...fs.readdirSync(OUT)]);
+} else {
+  execSync(`cd "${OUT}" && zip -qr "${zipPath}" . -x "*.DS_Store"`);
+}
 console.log("Firefox paketi hazır:", zipPath);

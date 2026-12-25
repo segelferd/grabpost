@@ -2,6 +2,9 @@
 
 Her düzeltme kendi sürüm numarasını aldı. En yeni en üstte.
 
+## v1.50.7
+- Reddit çerezleri daha dar kapsamda: yalnız www.reddit.com'a gönderilecek çerezler okunuyor (old.reddit.com gibi alt alan adlarına özel olanlar hariç), çerez kuralı yalnız GrabPost'un kendi başlattığı arka plan isteklerine uygulanıyor (önceden Reddit'in kendi arka plan betiğinin isteklerine de uygulanabiliyordu) ve çerez bulunamazsa eski kural siliniyor. Gizlilik sayfası bu davranışı, yerelde tutulan kayıtları ve Imgur gibi bağlantılı siteleri ayrıntılı anlatıyor. 8 konsol günlük satırı kaldırıldı; tools/build-firefox.mjs Windows'ta da çalışıyor. Yeni izin yok
+
 ## v1.50.6
 - Paneldeki Kaynak Kod ve Değerlendir bağlantıları çalışıyor: GitHub deposu ve eklentinin kurulduğu mağaza sayfası (Firefox'ta AMO, diğerlerinde Chrome Web Mağazası). Önceden her dilde Türkçe 'henüz yayınlanmadı' uyarısı çıkıyordu
 

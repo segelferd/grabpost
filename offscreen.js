@@ -10,5 +10,3 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   pending.then(sendResponse);
   return message?.type !== "REVOKE_BLOB_URL"; // REVOKE yanıt beklemez
 });
-
-console.log("[GrabPost:offscreen] Hazır (yerel FFmpeg dosyalarıyla), işleme mesajları bekleniyor.");

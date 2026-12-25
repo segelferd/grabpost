@@ -177,7 +177,6 @@ async function resolveAudio(sources) {
     seen.add(url);
     const res = await fetchOk(url);
     if (res) {
-      console.log("[GrabPost:offscreen] Ses dosyası bulundu:", url);
       return new Uint8Array(await res.arrayBuffer());
     }
   }
@@ -233,12 +232,10 @@ async function mergeVideoAudio(videoUrl, audioSources) {
   if (!audioBuf) throw new NoAudioError();
 
   const ffmpeg = await getFfmpeg();
-  console.log("[GrabPost:offscreen] Video indiriliyor...");
   const videoBuf = await fetchVideoBuffer(videoUrl);
   await ffmpeg.writeFile("video_only.mp4", videoBuf);
   await ffmpeg.writeFile("audio_only.mp4", audioBuf);
 
-  console.log("[GrabPost:offscreen] Video+ses birleştiriliyor (yeniden kodlama yapılmıyor, hızlı)...");
   await runFfmpeg(ffmpeg, ["-i", "video_only.mp4", "-i", "audio_only.mp4", "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-shortest", "output.mp4"]);
 
   const data = await ffmpeg.readFile("output.mp4");
@@ -254,7 +251,6 @@ async function mergeVideoAudio(videoUrl, audioSources) {
 async function burnTitleIntoVideo(videoUrl, title, audioSources) {
   const ffmpeg = await getFfmpeg();
 
-  console.log("[GrabPost:offscreen] Video indiriliyor:", videoUrl);
   const videoBuf = await fetchVideoBuffer(videoUrl);
   await ffmpeg.writeFile("input.mp4", videoBuf);
 
@@ -275,7 +271,6 @@ async function burnTitleIntoVideo(videoUrl, title, audioSources) {
     `drawtext=fontfile=font.ttf:text='${safeTitle}':fontcolor=white:fontsize=22:` +
     `x=(w-text_w)/2:y=h-${VIDEO_BAND_HEIGHT}+(${VIDEO_BAND_HEIGHT}-th)/2`;
 
-  console.log("[GrabPost:offscreen] FFmpeg işleniyor (bu biraz sürebilir)...");
   const args = audioBuf
     ? ["-i", "input.mp4", "-i", "audio_only.mp4", "-map", "0:v:0", "-map", "1:a:0", "-vf", drawtext, "-c:a", "copy", "-shortest", "output.mp4"]
     : ["-i", "input.mp4", "-vf", drawtext, "-codec:a", "copy", "output.mp4"];

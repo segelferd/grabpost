@@ -251,7 +251,6 @@ export function migrateDownloadedPostsIfNeeded() {
     batch.downloadedCount = Object.keys(batch).length;
     await chrome.storage.local.set(batch);
     await chrome.storage.local.remove("downloadedPosts");
-    console.log(`[GrabPost] ${Object.keys(batch).length} indirilmiş gönderi kaydı yeni yapıya taşındı.`);
   });
 }
 
@@ -434,7 +433,6 @@ export function migrateSubscriptionsToSyncIfNeeded() {
     await setSubscriptionsIdentity(identity);
     await chrome.storage.local.set({ subscriptionsState: state });
     await chrome.storage.local.remove("subscriptions"); // eski formatı temizle
-    console.log(`[GrabPost] ${legacy.length} abonelik yeni (senkronize) formata taşındı.`);
   });
 }
 

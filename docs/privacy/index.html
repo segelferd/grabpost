@@ -21,7 +21,7 @@
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <div class="wrap"><header class="top"><a class="brand" href="../"><img src="../assets/img/icon48.png" alt="" width="30" height="30">GrabPost</a><details class="langs"><summary aria-label="Language">English</summary><ul><li><a href="../privacy/" hreflang="en" lang="en" aria-current="true">English</a></li><li><a href="../tr/privacy/" hreflang="tr" lang="tr">Türkçe</a></li><li><a href="../de/privacy/" hreflang="de" lang="de">Deutsch</a></li><li><a href="../fr/privacy/" hreflang="fr" lang="fr">Français</a></li><li><a href="../es/privacy/" hreflang="es" lang="es">Español</a></li><li><a href="../pt-br/privacy/" hreflang="pt-BR" lang="pt-BR">Português (BR)</a></li><li><a href="../it/privacy/" hreflang="it" lang="it">Italiano</a></li><li><a href="../ru/privacy/" hreflang="ru" lang="ru">Русский</a></li><li><a href="../cs/privacy/" hreflang="cs" lang="cs">Čeština</a></li><li><a href="../ar/privacy/" hreflang="ar" lang="ar">العربية</a></li><li><a href="../hi/privacy/" hreflang="hi" lang="hi">हिन्दी</a></li><li><a href="../id/privacy/" hreflang="id" lang="id">Bahasa Indonesia</a></li><li><a href="../ja/privacy/" hreflang="ja" lang="ja">日本語</a></li><li><a href="../ko/privacy/" hreflang="ko" lang="ko">한국어</a></li><li><a href="../zh-cn/privacy/" hreflang="zh-CN" lang="zh-CN">简体中文</a></li></ul></details></header></div><main id="main" class="wrap legal"><h1>Privacy policy</h1>
-<p class="updated">GrabPost - Downloader for Reddit · Last updated: November 8, 2026</p>
+<p class="updated">GrabPost - Downloader for Reddit · Last updated: December 25, 2026</p>
 
 <p><b>Short version:</b> GrabPost has no servers, no analytics and no accounts. It does not send anything about you to the developer or to anyone else. It talks to Reddit and to the sites that host Reddit media, only to find and download the posts you ask for.</p>
 
@@ -31,6 +31,8 @@
 <li>Your settings (folder and file name templates, language, filters and so on).</li>
 <li>The subreddits and users you follow, with their options, and the new posts waiting in that list.</li>
 <li>Which posts you already downloaded, and a download history (post title, subreddit, author, date and file name).</li>
+<li>Downloads that failed, so you can retry them (post title, subreddit, author, date, media addresses and the error).</li>
+<li>If you turn on skipping duplicate media: short codes calculated from the files you downloaded, and the IDs of downloaded videos, used to recognize the same media again.</li>
 <li>A backup file that GrabPost writes to your Downloads folder (Downloads/GrabPost-Yedek). You can delete it at any time.</li>
 </ul>
 <p>If browser sync is on, your settings and follow list are also stored in your browser account (<code>chrome.storage.sync</code>), so they come back on your other computers or after a reinstall. That copy is kept by your browser vendor under its own privacy policy, not by GrabPost.</p>
@@ -42,12 +44,13 @@
 <tr><td>reddit.com</td><td>Reading posts, listings, your saved posts and the sources you follow.</td></tr>
 <tr><td>redd.it, redditmedia.com</td><td>Downloading images and videos that Reddit hosts.</td></tr>
 <tr><td>redgifs.com</td><td>Downloading Redgifs videos linked from Reddit posts.</td></tr>
-<tr><td>imgur.com and other linked hosts</td><td>Only when you download a post that links to them.</td></tr>
+<tr><td>imgur.com and other linked hosts</td><td>Finding and downloading media linked from the posts you download and from new posts in the sources you follow.</td></tr>
 </table>
-<p>These requests go directly from your browser to those sites. Like any visit, they can see your IP address and the requests your browser makes. GrabPost adds nothing about you to them.</p>
+<p>These requests go directly from your browser to those sites. Like any visit, they can see your IP address and the requests your browser makes. GrabPost adds nothing about you to them, except your Reddit login cookies on background requests to reddit.com (see below).</p>
 
 <h2>Your Reddit login</h2>
-<p>To download your saved posts and posts from age-restricted communities, GrabPost reads your reddit.com cookies and sends them only with its own requests to reddit.com, exactly as your browser would. Cookies are never stored by GrabPost and never sent anywhere else.</p>
+<p>To download your saved posts and posts from age-restricted communities, GrabPost uses the Reddit login in your browser. It reads the cookies your browser would send to www.reddit.com, including the one that keeps you signed in, when the browser starts, before it checks the sources you follow, before a test notification and before a bulk download that reads your saved posts or a Reddit listing directly.</p>
+<p>The cookies are placed in a temporary browser rule that adds them to background requests to reddit.com. The rule is limited to background requests that GrabPost itself starts, so it does not change requests made by Reddit's own pages or background scripts. The browser discards it when it closes, and GrabPost removes it if it finds no Reddit cookies the next time it reads them. GrabPost does not write cookie values to its storage, its backup file or its log, and does not send your Reddit cookies to any other site.</p>
 
 <h2>Permissions and why they are needed</h2>
 <table>

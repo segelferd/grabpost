@@ -1142,9 +1142,14 @@ async function checkSubscription(sub) {
 
 async function updateRedditCookieRule() {
   try {
-    const cookies = await chrome.cookies.getAll({ domain: "reddit.com" });
+    // Çerezli Reddit isteklerinin hepsi www.reddit.com'a gidiyor; sadece o
+    // adrese gönderilecek çerezler okunuyor (ortak ".reddit.com" çerezleri dahil,
+    // old.reddit.com gibi diğer alt alan adlarına özel olanlar hariç).
+    const cookies = await chrome.cookies.getAll({ url: "https://www.reddit.com/" });
     if (!cookies.length) {
-      log.debug("Reddit çerezi bulunamadı (giriş yapılmamış olabilir)");
+      // Eski giriş bilgisi önceki kuralda kalmasın.
+      await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [1] });
+      log.debug("Reddit çerezi bulunamadı, çerez kuralı kaldırıldı");
       return;
     }
     // TEŞHİS: hangi çerezlerin (isim olarak, değer değil) okunduğunu
@@ -1187,6 +1192,11 @@ async function updateRedditCookieRule() {
             // sekme kimliğine sahip olduğu için bu kural onları hiç
             // etkilemiyor artık.
             tabIds: [-1],
+            // Reddit'in kendi service worker'ı da sekmesiz (-1) istek atıyor;
+            // kural yalnız GrabPost'un başlattığı isteklere uygulansın.
+            // chrome.runtime.id KULLANMA: Firefox'ta eklenti adresinin alan
+            // adı kimlik değil, kuruluma özel bir UUID.
+            initiatorDomains: [new URL(chrome.runtime.getURL("")).hostname],
           },
         },
       ],

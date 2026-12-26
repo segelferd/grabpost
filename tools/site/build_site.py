@@ -173,7 +173,7 @@ def privacy_page():
     L = dict(EN, _code="en")
     body = (ROOT / "tools/site/privacy.html").read_text(encoding="utf-8")
     out = head(L, "en", "ltr", 1, BASE + "privacy/", "GrabPost privacy policy", "What GrabPost stores, what it sends and where. Short answer: nothing leaves your browser except requests to Reddit and its media hosts.", "og_en.png")
-    out += header(L, "", 1, "privacy/") + f'<main id="main" class="wrap legal">{body}</main>' + footer(L, 1) + "\n</body>\n</html>\n"
+    out += header(L, "", 1) + f'<main id="main" class="wrap legal">{body}</main>' + footer(L, 1) + "\n</body>\n</html>\n"
     return out
 
 

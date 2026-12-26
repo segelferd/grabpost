@@ -1,5 +1,5 @@
 <h1>Privacy policy</h1>
-<p class="updated">GrabPost - Downloader for Reddit · Last updated: December 25, 2026</p>
+<p class="updated">GrabPost - Downloader for Reddit · Last updated: December 26, 2026</p>
 
 <p><b>Short version:</b> GrabPost has no servers, no analytics and no accounts. It does not send anything about you to the developer or to anyone else. It talks to Reddit and to the sites that host Reddit media, only to find and download the posts you ask for.</p>
 
@@ -7,8 +7,10 @@
 <p>Everything below is stored by your browser on your own computer:</p>
 <ul>
 <li>Your settings (folder and file name templates, language, filters and so on).</li>
-<li>The subreddits and users you follow, with their options, and the new posts waiting in that list.</li>
+<li>The subreddits and users you follow, with their options.</li>
+<li>For each one: the last post seen, when it was last checked, how far its list has been read, and the new posts waiting to be handled or downloaded (title, subreddit, author, date, link and media details). This is not synced, but it is included in the backup file.</li>
 <li>Which posts you already downloaded, and a download history (post title, subreddit, author, date and file name).</li>
+<li>Downloads in progress, so GrabPost can tell if one was interrupted (post title, subreddit, author, date, link, media addresses, file name, start time and, if you skip duplicate media, the codes used to recognize the file). This is not synced or included in the backup file. Each entry is removed when the download ends; if the browser closes first, GrabPost checks it the next time it runs.</li>
 <li>Downloads that failed, so you can retry them (post title, subreddit, author, date, media addresses and the error).</li>
 <li>If you turn on skipping duplicate media: short codes calculated from the files you downloaded, and the IDs of downloaded videos, used to recognize the same media again.</li>
 <li>A backup file that GrabPost writes to your Downloads folder (Downloads/GrabPost-Yedek). You can delete it at any time.</li>

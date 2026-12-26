@@ -10,7 +10,11 @@ import {
   MAX_FAVORITES,
   updateSubscription,
   migrateSubscriptionsToSyncIfNeeded,
-  addPendingPosts,
+  commitSubscriptionScan,
+  getSubscriptionQueue,
+  markQueueAttempt,
+  settleSubscriptionQueue,
+  normalizePostKey,
   clearPendingPosts,
   removePendingPosts,
   withStorageLock,
@@ -251,10 +255,26 @@ async function downloadImageWithTitleOverlay(imageUrl, title, filename) {
 }
 
 /** Tek bir dosyanın yeniden denenebilir bağlamını saklar (galeride sadece o öğe). */
-function rememberDownloadContext(downloadId, media, url, meta, postId, filename) {
+function rememberDownloadContext(downloadId, media, meta, postId, filename) {
   if (downloadId == null) return;
-  const single = { ...media, type: media.type === "gallery" ? "image" : media.type, urls: [url] };
-  downloadContextById.set(downloadId, { media: single, meta, postId: media.urls.length > 1 ? null : postId, filename });
+  downloadContextById.set(downloadId, { media, meta, postId, filename });
+}
+
+/**
+ * v1.50.8: Çok dosyalı gönderinin yalnız verilen dosyalarını taşıyan medya
+ * nesnesi. Yeniden denemede dosyalar aynı klasöre, aynı sıra numarasıyla insin
+ * diye galerinin bilgisi de saklanır.
+ */
+function galleryPart(media, positions, timestamp) {
+  const total = media.galleryTotal || media.urls.length;
+  if (total < 2) return media;
+  return {
+    ...media,
+    urls: positions.map((i) => media.urls[i]),
+    galleryTotal: total,
+    galleryIndexes: positions.map((i) => media.galleryIndexes?.[i] ?? i),
+    galleryTimestamp: media.galleryTimestamp || timestamp,
+  };
 }
 
 /**
@@ -280,8 +300,12 @@ function checkNamingConflict(ctx, item) {
   chrome.storage.local.set({ namingConflict: { at: Date.now(), expected: ctx.filename, actual: actual.split("/").pop() } }).catch(() => {});
 }
 
-function recordFailure(media, meta, postId, error) {
-  addFailedDownload({ media, meta, postId: postId || null, error: String(error || "unknown").slice(0, 300) }).catch(() => {});
+/** Başarısız listesine yazar. Dönüş: yazılabildiyse true. */
+function recordFailure(media, meta, postId, error, extra = {}) {
+  return addFailedDownload({ ...extra, media, meta, postId: postId || null, error: String(error || "unknown").slice(0, 300) }).then(
+    () => true,
+    () => false,
+  );
 }
 
 /**
@@ -291,24 +315,113 @@ function recordFailure(media, meta, postId, error) {
  * kendisi iptal ettiyse kaydedilmiyor.
  */
 const downloadContextById = new Map();
-chrome.downloads.onChanged.addListener((delta) => {
+
+/**
+ * v1.50.8 KALICI İNDİRME TAKİBİ: Bu bilgi yalnız bellekteydi. Arka plan
+ * kapanıp yeniden açılınca kayboluyor, sonradan kesilen indirme "indirildi"
+ * olarak kalıyordu. Artık süren indirmeler "activeDownloads" anahtarında da
+ * duruyor; sonuç, gönderi kaydı yazıldıktan sonra (live) işleniyor.
+ */
+const ACTIVE_DOWNLOADS_KEY = "activeDownloads";
+function editActiveDownloads(edit) {
+  return withStorageLock(async () => {
+    const { [ACTIVE_DOWNLOADS_KEY]: active = {} } = await chrome.storage.local.get(ACTIVE_DOWNLOADS_KEY);
+    edit(active);
+    await chrome.storage.local.set({ [ACTIVE_DOWNLOADS_KEY]: active });
+  }).catch((error) => log.warn("Süren indirme kaydı yazılamadı:", error?.message || error));
+}
+
+async function saveActiveDownloads(ids) {
+  for (const id of ids) {
+    const [item] = await chrome.downloads.search({ id }).catch(() => []);
+    if (item && downloadContextById.has(id)) downloadContextById.get(id).startTime = item.startTime;
+  }
+  return editActiveDownloads((active) => {
+    for (const id of ids) {
+      const ctx = downloadContextById.get(id);
+      if (!ctx) continue;
+      const { live, settling, finalState, closedByBrowser, ...plain } = ctx;
+      active[id] = plain;
+    }
+  });
+}
+
+/** Kayıt yazıldı: bu indirmelerin sonucu artık işlenebilir (arada bitmiş ya da kesilmiş olanlar dahil). */
+function activateDownloads(ids) {
+  return Promise.all(
+    ids.map((id) => {
+      const ctx = downloadContextById.get(id);
+      if (ctx) ctx.live = true;
+      return settleDownload(id).catch((error) => log.warn("İndirme sonucu işlenemedi:", error?.message || error));
+    }),
+  );
+}
+
+async function settleDownload(id) {
+  const ctx = downloadContextById.get(id);
+  if (!ctx?.live || ctx.settling) return;
+  ctx.settling = true;
+  const found = await chrome.downloads.search({ id }).catch(() => null);
+  const item = found?.[0];
+  const state = ctx.finalState || (found ? item?.state : "in_progress"); // sorgu hatası sonuç sayılmaz
+  if (state === "in_progress") {
+    ctx.settling = false;
+    return; // bitince onChanged haber verecek
+  }
+  if (state === "complete") checkNamingConflict(ctx, item);
+  if (state === "interrupted") {
+    const canceled = ctx.canceled || (item?.error === "USER_CANCELED" && !ctx.closedByBrowser);
+    if (canceled && !ctx.canceled) {
+      // Önce yazılıyor: tarayıcı tam bu sırada kapanırsa iptal, kesinti sanılıp geri gelmesin.
+      ctx.canceled = true;
+      await saveActiveDownloads([id]);
+    }
+    if (ctx.fingerprints) await forgetMediaFingerprints(ctx.fingerprints.hashes, ctx.fingerprints.dhash).catch(() => {});
+    // Gönderiyi "indirildi" saymaktan vazgeç ve geçmişteki başarılı görünen kaydı düzelt.
+    await undoDownloadRecord(ctx.undoKey, id, { isGallery: !!ctx.media.galleryTotal }).catch(() => {});
+    // Kullanıcının kendi iptali başarısız listesine yazılmaz.
+    if (!canceled) await recordFailure(ctx.media, ctx.meta, ctx.postId, `download_interrupted: ${item?.error || "?"}`);
+  }
+  downloadContextById.delete(id);
+  await editActiveDownloads((active) => delete active[id]);
+}
+
+/** Arka plan yeniden açılınca önceki çalışmadan kalan indirmeleri geri yükler. */
+async function restoreActiveDownloads() {
+  const { [ACTIVE_DOWNLOADS_KEY]: active = {} } = await chrome.storage.local.get(ACTIVE_DOWNLOADS_KEY);
+  const { sessionAlive } = (await chrome.storage.session?.get("sessionAlive")) || {};
+  const ids = [];
+  for (const [key, ctx] of Object.entries(active)) {
+    const id = Number(key);
+    if (downloadContextById.has(id)) continue;
+    const found = await chrome.downloads.search({ id }).catch(() => null);
+    // Firefox indirme kimliklerini her açılışta yeniden dağıtabiliyor: başlangıç saati de tutmalı.
+    const same = !found || (found[0] && Date.parse(found[0].startTime) === Date.parse(ctx.startTime));
+    // Tarayıcı kapanınca listeden düşen indirme tamamlanmamıştır. Aynı oturumda
+    // listede yoksa kullanıcı listeyi temizlemiştir; kayda dokunulmaz.
+    if (!same) ctx.finalState = sessionAlive ? "gone" : "interrupted";
+    // Chrome normal kapanırken süren indirmeyi USER_CANCELED yazıyor. Oturum
+    // içindeki gerçek iptal görülüp işlendiği (ctx.canceled) için buradaki kesintidir.
+    else if (!sessionAlive && found?.[0]?.state === "interrupted") ctx.closedByBrowser = true;
+    downloadContextById.set(id, ctx);
+    ids.push(id);
+  }
+  return ids;
+}
+const activeDownloadsRestored = restoreActiveDownloads()
+  .then(activateDownloads)
+  // En sonda: işlem yarıda kalırsa sonraki uyanış yine "yeni oturum" sayılsın.
+  .then(() => chrome.storage.session?.set({ sessionAlive: true }))
+  .catch((error) => log.warn("Süren indirmeler geri yüklenemedi:", error?.message || error));
+
+chrome.downloads.onChanged.addListener(async (delta) => {
+  const state = delta.state?.current;
+  if (state !== "complete" && state !== "interrupted") return;
+  if (!downloadContextById.has(delta.id)) await activeDownloadsRestored;
   const ctx = downloadContextById.get(delta.id);
   if (!ctx) return;
-  const state = delta.state?.current;
-  if (state === "complete") {
-    downloadContextById.delete(delta.id);
-    chrome.downloads.search({ id: delta.id }).then(([item]) => checkNamingConflict(ctx, item)).catch(() => {});
-  }
-  if (state === "interrupted") {
-    downloadContextById.delete(delta.id);
-    if (ctx.fingerprints) forgetMediaFingerprints(ctx.fingerprints.hashes, ctx.fingerprints.dhash).catch(() => {});
-    chrome.downloads.search({ id: delta.id }).then(([item]) => {
-      if (item?.error === "USER_CANCELED") return;
-      recordFailure(ctx.media, ctx.meta, ctx.postId, `download_interrupted: ${item?.error || "?"}`);
-      // Gönderiyi "indirildi" saymaktan vazgeç (tek dosyalıysa) ve geçmişteki başarılı görünen kaydı kaldır.
-      undoDownloadRecord(ctx.postId, delta.id).catch(() => {});
-    });
-  }
+  ctx.finalState = state;
+  await settleDownload(delta.id);
 });
 
 /** Offscreen document'ı (video işleme sayfası) yoksa oluşturur, varsa dokunmaz. */
@@ -391,18 +504,50 @@ function throttledSleep() {
  */
 let globalDownloadQueueTail = Promise.resolve();
 
-async function downloadMedia(media, meta, postId) {
+/**
+ * v1.50.8 ÇİFT İNDİRME: Sırada bekleyen ya da inen gönderi ikinci bir yoldan
+ * (bildirim + panel, elle + toplu) gelirse yeni iş açılmaz, var olan işin
+ * sonucu paylaşılır. İş bittikten sonraki istek yeni indirmedir; kullanıcı
+ * bilerek tekrar indirebilir. skipIfDownloaded: kendiliğinden çalışan yollar
+ * için, sıra gelince "bu arada indi mi" diye bir kez daha bakılır.
+ */
+const queuedPosts = new Map();
+function queueKeyOf(media, postId) {
+  if (media?.galleryTotal || !/\/comments\/|^t3_/i.test(String(postId || ""))) return null;
+  return normalizePostKey(postId);
+}
+
+function downloadMedia(media, meta, postId, { skipIfDownloaded = false } = {}) {
+  const key = queueKeyOf(media, postId);
+  const queued = key && queuedPosts.get(key);
+  // Bekleyen iş "zaten inmiş" diye atlanırsa bilerek yapılan istek yine de insin.
+  if (queued) return skipIfDownloaded ? queued : queued.then((result) => (result?.alreadyDownloaded ? downloadMedia(media, meta, postId) : result));
+  const job = enqueueDownload(media, meta, postId, skipIfDownloaded);
+  if (key) {
+    queuedPosts.set(key, job);
+    const release = () => {
+      if (queuedPosts.get(key) === job) queuedPosts.delete(key);
+    };
+    job.then(release, release);
+  }
+  return job;
+}
+
+function enqueueDownload(media, meta, postId, skipIfDownloaded) {
   const runNext = globalDownloadQueueTail
-    .then(() => downloadMediaInternal(media, meta, postId))
+    .then(async () => {
+      if (skipIfDownloaded && (await isPostDownloaded(postId))) return { ok: true, count: 0, skipped: 0, alreadyDownloaded: true };
+      return downloadMediaInternal(media, meta, postId);
+    })
     .then(
-      (result) => {
+      async (result) => {
         // v1.45.2: başarısız indirmeleri Geçmiş > Başarısız listesine kaydet (medyasız gönderiler hariç)
-        if (!result?.ok && result?.code !== "NO_MEDIA") recordFailure(media, meta, postId, result?.error);
+        if (!result?.ok && result?.code !== "NO_MEDIA") result.recorded = await recordFailure(media, meta, postId, result?.error);
         return result;
       },
-      (error) => {
-        recordFailure(media, meta, postId, String(error?.message || error));
-        throw error;
+      async (error) => {
+        const recorded = await recordFailure(media, meta, postId, String(error?.message || error));
+        throw Object.assign(new Error(String(error?.message || error)), { recorded });
       },
     );
   // v1.44.1: Bekleme (1-2.2 sn) artık SIRADAKİ indirmeden önce yapılıyor,
@@ -436,7 +581,7 @@ async function downloadMediaInternalBody(media, meta, postId) {
     return { ok: false, error: "Bu gönderide indirilebilir medya bulunamadı.", code: "NO_MEDIA" };
   }
 
-  const useGalleryFolder = settings.useGalleryFolders && media.urls.length > 1;
+  const useGalleryFolder = settings.useGalleryFolders && (media.galleryTotal || media.urls.length) > 1;
   const folderPattern = useGalleryFolder
     ? `${settings.folderDestination}/{subreddit}_gallery_{timestamp}`
     : settings.folderDestination;
@@ -452,7 +597,7 @@ async function downloadMediaInternalBody(media, meta, postId) {
   // ÖNEMLİ: Tüm galeri için TEK bir zaman damgası kullanıyoruz. Her dosya
   // için ayrı ayrı hesaplansaydı (eskiden olduğu gibi), 6 görsellik bir
   // galeri 6 farklı klasöre dağılırdı (her biri kendi milisaniyesiyle).
-  const sharedTimestamp = Date.now();
+  const sharedTimestamp = media.galleryTimestamp || Date.now();
 
   const shouldEmbedTitle =
     settings.embedTitleOnImages && (media.type === "image" || media.type === "gallery") && postForFilename.title;
@@ -484,9 +629,10 @@ async function downloadMediaInternalBody(media, meta, postId) {
       pending.dhash ? markPerceptualHashSeen(pending.dhash) : null,
     ]).catch((error) => log.warn("Parmak izi kaydedilemedi:", error?.message || error));
   };
-  for (let i = 0; i < media.urls.length; i++) {
+  const downloadOne = async (i) => {
     const originalUrl = media.urls[i];
     let downloadUrl = originalUrl;
+    const fileMedia = galleryPart(media, [i], sharedTimestamp);
 
     // ÖNEMLİ EK GÜVENLİK: Bu döngü galeri gibi ÇOK DOSYALI gönderilerde
     // birden fazla kez çalışıyor — önceden aralarında hiç bekleme yoktu,
@@ -511,7 +657,7 @@ async function downloadMediaInternalBody(media, meta, postId) {
         filenamePattern: settings.filenamePattern,
         post: postForFilename,
         url: originalUrl,
-        index: i,
+        index: media.galleryIndexes?.[i] ?? i,
         timestamp: sharedTimestamp,
       });
     } catch (error) {
@@ -574,7 +720,7 @@ async function downloadMediaInternalBody(media, meta, postId) {
       }
       if (duplicate) {
         skippedDuplicates++;
-        continue; // bu dosyayı atla, galerideki bir sonrakine geç
+        return; // bu dosyayı atla, galerideki bir sonrakine geç
       }
     }
 
@@ -586,8 +732,8 @@ async function downloadMediaInternalBody(media, meta, postId) {
       const result = await downloadVideoWithTitleOverlay(originalUrl, postForFilename.title, filename, audio);
       if (result?.ok) {
         downloadIds.push(result.downloadId);
-        rememberDownloadContext(result.downloadId, media, originalUrl, meta, postId, filename);
-        continue;
+        rememberDownloadContext(result.downloadId, fileMedia, meta, postId, filename);
+        return;
       }
       log.warn("Video başlık gömme başarısız, düz indirmeye dönülüyor:", result?.error);
       // Başarısız olursa aşağıdaki ses birleştirme / normal indirme akışına devam ediyoruz.
@@ -598,8 +744,8 @@ async function downloadMediaInternalBody(media, meta, postId) {
       const result = await downloadVideoWithAudioMerge(originalUrl, audio, filename);
       if (result?.ok) {
         downloadIds.push(result.downloadId);
-        rememberDownloadContext(result.downloadId, media, originalUrl, meta, postId, filename);
-        continue;
+        rememberDownloadContext(result.downloadId, fileMedia, meta, postId, filename);
+        return;
       }
       if (result?.noAudio) {
         log.debug("Videoda ayrı ses yok, doğrudan indiriliyor.");
@@ -616,8 +762,8 @@ async function downloadMediaInternalBody(media, meta, postId) {
       const result = await downloadImageWithTitleOverlay(originalUrl, postForFilename.title, filename);
       if (result?.ok) {
         downloadIds.push(result.downloadId);
-        rememberDownloadContext(result.downloadId, media, originalUrl, meta, postId, filename);
-        continue;
+        rememberDownloadContext(result.downloadId, fileMedia, meta, postId, filename);
+        return;
       }
       log.warn("Başlık yazısı eklenemedi, orijinal görsel indiriliyor:", result?.error);
       // Başarısız olursa aşağıdaki normal indirme akışına devam ediyoruz.
@@ -635,8 +781,8 @@ async function downloadMediaInternalBody(media, meta, postId) {
       if (fetched?.ok) {
         const { downloadId: blobDownloadId } = await downloadOffscreenResult(fetched, filename);
         downloadIds.push(blobDownloadId);
-        rememberDownloadContext(blobDownloadId, media, originalUrl, meta, postId, filename);
-        continue;
+        rememberDownloadContext(blobDownloadId, fileMedia, meta, postId, filename);
+        return;
       }
       log.warn("Dosya eklenti içinde çekilemedi, doğrudan indiriliyor:", downloadUrl, fetched?.error);
     }
@@ -647,7 +793,7 @@ async function downloadMediaInternalBody(media, meta, postId) {
     // TÜM indirmeleri reddediyordu — hem görsel hem video. Kaldırdım.
     const downloadId = await downloadWithFilename(downloadUrl, filename);
     downloadIds.push(downloadId);
-    rememberDownloadContext(downloadId, media, originalUrl, meta, postId, filename);
+    rememberDownloadContext(downloadId, fileMedia, meta, postId, filename);
 
     // TEŞHİS DÜZELTMESİ: chrome.downloads.search()'ü indirmeyi
     // başlattıktan HEMEN sonra çağırıyorduk — ama Chrome o anda dosya
@@ -665,26 +811,52 @@ async function downloadMediaInternalBody(media, meta, postId) {
         bizim_istediğimiz: filename,
       });
     }, 1000);
+  };
+
+  // v1.50.8: Galeride bir dosyanın hatası ötekileri durdurmaz.
+  const failedPositions = [];
+  let firstError = null;
+  for (let i = 0; i < media.urls.length; i++) {
+    try {
+      await downloadOne(i);
+    } catch (error) {
+      pendingFingerprints = null;
+      failedPositions.push(i);
+      firstError ??= error;
+      log.warn(`Dosya indirilemedi (${i + 1}/${media.urls.length}):`, error?.message || error);
+    }
   }
+  if (failedPositions.length && !downloadIds.length && !skippedDuplicates) throw firstError;
 
   await commitPendingFingerprints();
+  // Yalnız inmeyen dosyalar başarısız listesine girer, yeniden deneme inenleri tekrar indirmez.
+  if (failedPositions.length) await recordFailure(galleryPart(media, failedPositions, sharedTimestamp), meta, postId, String(firstError?.message || firstError));
 
-  if (settings.markDownloaded) {
+  const undoKey = postId || makeDedupeKey(postForFilename, media);
+  for (const id of downloadIds) if (downloadContextById.has(id)) downloadContextById.get(id).undoKey = undoKey;
+  await saveActiveDownloads(downloadIds);
+  try {
+    await recordDownloadedPost();
+  } finally {
+    activateDownloads(downloadIds);
+  }
+  if (downloadIds.length) noteDownloadForAutoBackup();
+
+  log.debug("downloadMedia finished, count:", downloadIds.length);
+  return { ok: true, count: downloadIds.length, skipped: skippedDuplicates, failed: failedPositions.length };
+
+  async function recordDownloadedPost() {
+    if (!settings.markDownloaded) return;
     // ÖNEMLİ: postId (permalink/fullname) verilmişse onu kullanıyoruz —
     // bu, tıklamadan ÖNCE (sayfa taranırken) "bu gönderi indirilmiş mi"
     // kontrolü yapabilmemizi sağlıyor (yeşil tik özelliği için gerekli).
     // Verilmemişse (eski davranış) içerik özetinden hash üretiyoruz.
-    const dedupeKey = postId || makeDedupeKey(postForFilename, media);
-    await markPostDownloaded(dedupeKey, {
+    await markPostDownloaded(undoKey, {
       ...postForFilename,
       count: downloadIds.length,
       downloadIds, // v1.44.4: Geçmiş sekmesinden "klasörde göster" için
     });
   }
-  if (downloadIds.length) noteDownloadForAutoBackup();
-
-  log.debug("downloadMedia finished, count:", downloadIds.length);
-  return { ok: true, count: downloadIds.length, skipped: skippedDuplicates };
 }
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -724,7 +896,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message?.type !== "DOWNLOAD_MEDIA") return false;
 
-  downloadMedia(message.media, message.meta, message.postId)
+  // bulk: sayfadaki toplu indirme. Gönderi taramadan sonra başka yoldan indiyse
+  // atlanır ("Zorla tekrar indir" açıksa atlanmaz). Tek tıklama her zaman indirir.
+  getSettings()
+    .then((settings) => downloadMedia(message.media, message.meta, message.postId, { skipIfDownloaded: !!message.bulk && !settings.forceRedownload }))
     .then(sendResponse)
     .catch((error) => {
       log.error("downloadMedia threw:", error);
@@ -816,22 +991,40 @@ async function fetchJsonDirect(url, headers) {
   }
 }
 
-async function getRedgifsTempTokenBg() {
-  const { data } = await fetchJsonDirect("https://api.redgifs.com/v2/auth/temporary");
+async function getRedgifsTempTokenBg(onStatus) {
+  const { data, status } = await fetchJsonDirect("https://api.redgifs.com/v2/auth/temporary");
+  onStatus?.(data ? 200 : status);
   return data?.token || null;
 }
 
-async function resolveRedgifsMp4Bg(id) {
-  const token = await getRedgifsTempTokenBg();
+async function resolveRedgifsMp4Bg(id, onStatus) {
+  const token = await getRedgifsTempTokenBg(onStatus);
   const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
-  const { data } = await fetchJsonDirect(`https://api.redgifs.com/v2/gifs/${id}`, headers);
+  const { data, status } = await fetchJsonDirect(`https://api.redgifs.com/v2/gifs/${id}`, headers);
+  onStatus?.(data ? 200 : status);
   const urls = data?.gif?.urls;
   return urls?.hd || urls?.sd || null;
 }
 
 /** v1.44.5: Medya çıkarma artık ortak modülde (src/media.js); burada sadece arka plana özgü bağımlılıklar veriliyor. */
 function extractMediaFromPostDataBg(postData) {
-  return extractMediaFromPostData(postData, { resolveRedgifsMp4: resolveRedgifsMp4Bg, fetchJson: fetchPublicJson });
+  return extractMediaFromPostData(postData, { resolveRedgifsMp4: (id) => resolveRedgifsMp4Bg(id), fetchJson: (url) => fetchPublicJson(url) });
+}
+
+/** v1.50.8: Medyayı çözer; çözülemediyse nedenin geçici (ağ, sunucu, hız sınırı) olup olmadığını da söyler. */
+async function resolveQueuedMedia(postData) {
+  let transient = false;
+  let error = null;
+  const onStatus = (status) => {
+    if (status != null && status < 500 && ![401, 403, 408, 425, 429].includes(status)) return;
+    transient = true;
+    error = status ? `HTTP ${status}` : "network";
+  };
+  const media = await extractMediaFromPostData(postData, {
+    resolveRedgifsMp4: (id) => resolveRedgifsMp4Bg(id, onStatus),
+    fetchJson: (url) => fetchPublicJson(url, onStatus),
+  });
+  return { media, transient, error };
 }
 
 /**
@@ -839,11 +1032,13 @@ function extractMediaFromPostDataBg(postData) {
  * "Access-Control-Allow-Origin: *" dönen servisler, çerezli istekleri CORS
  * gereği reddeder; bu yüzden Reddit dışı herkese açık API'ler bununla çağrılır.
  */
-async function fetchPublicJson(url) {
+async function fetchPublicJson(url, onStatus) {
   try {
     const res = await safeFetch(url, { credentials: "omit" });
+    onStatus?.(res.status);
     return res.ok ? await res.json() : null;
   } catch (error) {
+    onStatus?.(null);
     log.debug("fetchPublicJson başarısız:", url, error?.message || error);
     return null;
   }
@@ -886,8 +1081,68 @@ function passesSubscriptionFilters(sub, postData) {
   return true;
 }
 
-/** Tek bir aboneliği (subreddit/kullanıcı) kontrol eder, yeni medya varsa bildirim gösterir. */
+/** v1.50.8: Gönderinin medya çözümüne yeten küçük kopyası (kaynağın işlem sırasında saklanır). */
+function compactPost(p) {
+  const out = {};
+  for (const k of ["id", "permalink", "subreddit", "author", "title", "created_utc", "url", "domain", "post_hint", "is_gallery", "is_video", "gallery_data"]) {
+    if (p[k] != null) out[k] = p[k];
+  }
+  const media = p.media ?? p.secure_media;
+  if (media) {
+    out.media = {};
+    if (media.oembed) out.media.oembed = { provider_name: media.oembed.provider_name, html: media.oembed.html };
+    if (media.reddit_video) out.media.reddit_video = media.reddit_video;
+  }
+  if (p.media_metadata) out.media_metadata = Object.fromEntries(Object.entries(p.media_metadata).map(([k, m]) => [k, { status: m?.status, s: m?.s }]));
+  if (p.crosspost_parent_list?.[0]) out.crosspost_parent_list = [compactPost(p.crosspost_parent_list[0])];
+  return out;
+}
+
+/**
+ * v1.50.8 SAYFALAMA: İki kontrol arasında 25'ten fazla gönderi gelirse eskiler
+ * hiç görülmüyordu. "until" tarihine ulaşana kadar sonraki sayfalar (100'er)
+ * okunur. Kaynak başına kontrol başına en fazla SUB_EXTRA_PAGES istek; sınır
+ * ya da hata olursa kalınan yer (after) döner ve sonraki kontrolde sürer.
+ */
+const SUB_EXTRA_PAGES = 5;
+const SUB_QUEUE_PAUSE = 1500;
+const SUB_QUEUE_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;
+const isOldPost = (post, until) => (post.created_utc || 0) <= until;
+const unpinned = (children) => (children || []).filter((c) => !c.data?.stickied && !c.data?.pinned);
+
+/** Sayfa "until" tarihine ulaştı mı? Profil listeleri tarih sıralı olmayabiliyor: orada sayfada hiç yeni kalmamalı. */
+function reachedOld(page, until, isUser) {
+  if (!page.length) return false;
+  return isUser ? page.every((c) => isOldPost(c.data, until)) : isOldPost(page.at(-1).data, until);
+}
+
+async function readOlderPages(url, after, until, budget, isUser) {
+  const posts = [];
+  while (after && budget.pages > 0 && redditCooldownRemaining() === 0) {
+    budget.pages--;
+    await throttledSleep();
+    const { data } = await fetchJsonDirect(`${url.replace("limit=25", "limit=100")}&after=${encodeURIComponent(after)}`);
+    if (!data) break;
+    const page = unpinned(data.data?.children);
+    posts.push(...page.filter((c) => !isOldPost(c.data, until)));
+    after = reachedOld(page, until, isUser) ? null : data.data?.after || null;
+  }
+  return { posts, after };
+}
+
+/** Tek bir aboneliği kontrol eder: önce yeni gönderileri sıraya yazar, sonra sırayı işler. */
 async function checkSubscription(sub) {
+  try {
+    // Sıra çok birikmişse (ör. günlerce süren Redgifs arızası) yeni tarama bekler;
+    // "görüldü" işareti ilerlemediği için o gönderiler sonra kaldığı yerden okunur.
+    if ((await getSubscriptionQueue(sub.id)).length < SUB_QUEUE_PAUSE) await scanSubscription(sub);
+  } finally {
+    // Reddit'e ulaşılamasa da önceki kontrolden kalan gönderiler işlenir.
+    await processSubscriptionQueue(sub);
+  }
+}
+
+async function scanSubscription(sub) {
   // ÖNEMLİ YENİ DÜZELTME: Bekleyen (henüz indirilmemiş sanılan) gönderiler
   // arasında, kullanıcının BAŞKA bir yoldan (manuel tek-tık indirme,
   // profilinden bulup indirme vb.) zaten indirdiği olabilir. Önceki
@@ -978,13 +1233,13 @@ async function checkSubscription(sub) {
     return;
   }
 
-  const newestId = children[0]?.data?.id;
-  const newestCreated = children[0]?.data?.created_utc || null;
+  let newestId = children[0]?.data?.id;
+  let newestCreated = children[0]?.data?.created_utc || null;
 
   if (!sub.lastSeenId && !sub.lastSeenCreatedUtc) {
     // İlk kez takip ediliyor: geçmişteki gönderiler için bildirim GÖNDERME,
     // sadece "buradan sonrasını izle" referans noktasını kaydet.
-    await updateSubscription(sub.id, { lastSeenId: newestId, lastSeenCreatedUtc: newestCreated, lastCheckedAt: Date.now(), lastError: null });
+    await updateSubscription(sub.id, { lastSeenId: newestId, lastSeenCreatedUtc: newestCreated, lastCheckedAt: Date.now(), lastError: null, paged: true });
     log.debug(`${sub.type}:${sub.name} ilk kez takibe alındı, referans: ${newestId}`);
     return;
   }
@@ -1006,10 +1261,30 @@ async function checkSubscription(sub) {
   // sürümden gelen aboneliklerde tarih yoksa bir kereliğine eski yöntem
   // kullanılıyor, sonra tarih kaydediliyor.
   const watermark = sub.lastSeenCreatedUtc || null;
+
+  // v1.50.8: Sonraki sayfalar. Güncellemeden sonraki İLK kontrol eskisi gibi tek
+  // sayfadır (sub.paged henüz yok), böylece güncelleme eski gönderileri indirmez.
+  const budget = { pages: SUB_EXTRA_PAGES };
+  const backfill = [];
+  const olderPosts = []; // filigran karşılaştırmasına girmez: yarım kalan taramanın gönderileri filigrandan eskidir
+  if (watermark && sub.paged) {
+    const isUser = sub.type === "user";
+    const gaps = [...sub.backfill];
+    if (json.data.after && !reachedOld(unpinned(rawChildren), watermark, isUser)) gaps.unshift({ after: json.data.after, until: watermark, since: Date.now() });
+    for (const gap of gaps) {
+      const { posts, after } = await readOlderPages(url, gap.after, gap.until, budget, isUser);
+      olderPosts.push(...posts);
+      if (after && Date.now() - gap.since < SUB_QUEUE_MAX_AGE_MS) backfill.push({ ...gap, after });
+    }
+    // Profil listeleri tarih sıralı olmayabiliyor: en yeni gönderi sonraki sayfada da çıkabilir.
+    for (const { data } of olderPosts) {
+      if ((data.created_utc || 0) > (newestCreated || 0)) [newestId, newestCreated] = [data.id, data.created_utc];
+    }
+  }
   const newPostsData = [];
   const skippedNoMedia = [];
-  for (const child of children) {
-    if (watermark ? (child.data.created_utc || 0) <= watermark : child.data.id === sub.lastSeenId) break;
+  const cut = children.findIndex((c) => (watermark ? isOldPost(c.data, watermark) : c.data.id === sub.lastSeenId));
+  for (const child of [...(cut === -1 ? children : children.slice(0, cut)), ...olderPosts]) {
     if (postHasMedia(child.data)) {
       if (passesSubscriptionFilters(sub, child.data)) newPostsData.push(child.data);
       else log.debug(`${sub.type}:${sub.name} — "${child.data.title?.slice(0, 50)}" abonelik filtresine uymadı, atlandı`);
@@ -1025,86 +1300,83 @@ async function checkSubscription(sub) {
     );
   }
 
-  await updateSubscription(sub.id, {
-    lastSeenId: newestId,
-    // Filigran asla geriye gitmesin (en yeni gönderi silinmişse daha eski bir tarih gelebilir).
-    lastSeenCreatedUtc: Math.max(newestCreated || 0, watermark || 0) || null,
-    lastCheckedAt: Date.now(),
-    lastError: null,
-  });
+  // ÖNEMLİ: "Görüldü" işareti ile yeni gönderiler TEK yazmada kaydediliyor.
+  // Yazma başarısız olursa ikisi de değişmez, sonraki kontrol aynı yerden başlar.
+  await commitSubscriptionScan(
+    sub.id,
+    {
+      lastSeenId: newestId,
+      // Filigran asla geriye gitmesin (en yeni gönderi silinmişse daha eski bir tarih gelebilir).
+      lastSeenCreatedUtc: Math.max(newestCreated || 0, watermark || 0) || null,
+      lastCheckedAt: Date.now(),
+      lastError: null,
+      backfill,
+      paged: true,
+    },
+    newPostsData.map(compactPost),
+  );
+  if (newPostsData.length) log.debug(`${sub.type}:${sub.name} için ${newPostsData.length} yeni medyalı gönderi sıraya alındı`);
+}
 
-  if (newPostsData.length === 0) return;
-  log.debug(`${sub.type}:${sub.name} için ${newPostsData.length} yeni medyalı gönderi bulundu`);
+/**
+ * v1.50.8: Kaynağın işlem sırasını eritir. Medyası geçici bir hatayla (ağ,
+ * Redgifs/Imgur arızası) çözülemeyen gönderi sırada kalır, sonraki kontrolde
+ * yeniden denenir; 3 gün sonra bırakılır. Bildirim yalnız çözülenler için,
+ * kontrol başına bir kez gösterilir.
+ */
+async function processSubscriptionQueue(sub) {
+  const queue = await getSubscriptionQueue(sub.id);
+  if (!queue.length) return;
+  queue.sort((a, b) => (b.post.created_utc || 0) - (a.post.created_utc || 0));
 
-  // Medya bilgilerini ŞİMDİDEN çözüp bildirimle ilişkilendirerek saklıyoruz —
-  // kullanıcı "İndir"e bastığında tekrar Reddit'e sormaya gerek kalmasın
-  // (lastSeenId zaten ilerledi, o an tekrar sorsak "yeni" görünmezlerdi).
+  const finished = []; // sıradan çıkacaklar: zaten inmiş, medyasız ya da süresi dolmuş
   const resolvedPosts = [];
-  for (const postData of newPostsData) {
-    // ÖNEMLİ ÇİFT DÜZELTME:
-    // 1) Burada "https://www.reddit.com" önekiyle MUTLAK bir adres
-    //    oluşturuyorduk, ama content.js'teki manuel indirme akışı GÖRELİ
-    //    permalink kullanıyor (ör. "/r/sub/comments/xxx/"). Bu format
-    //    farkı yüzünden iki sistem birbirini HİÇ tanımıyordu — aynı
-    //    gönderi biri tarafından indirilmiş olsa bile diğeri bunu asla
-    //    bilemiyordu. Artık ikisi de aynı (göreli) formatı kullanıyor.
-    // 2) Bu gönderi daha önce (manuel/toplu indirme yoluyla) zaten
-    //    indirilmiş mi diye GENEL kayda bakıyoruz — sadece aboneliğin
-    //    KENDİ lastSeenId'sine güvenmek yeterli değilmiş, tam da bugün
-    //    yaşadığınız soruna sebep oldu.
-    if (await isPostDownloaded(postData.permalink)) {
-      log.debug(`${sub.type}:${sub.name} — "${postData.title?.slice(0, 50)}" zaten indirilmiş (genel kayıt), atlanıyor`);
+  const failuresByDomain = {};
+  for (const { post, addedAt } of queue) {
+    // Bu gönderi daha önce başka yoldan (elle/toplu/başka kaynak) inmiş mi: GENEL kayda bakılır.
+    if (await isPostDownloaded(post.permalink)) {
+      finished.push(post.permalink);
       continue;
     }
-    const media = await extractMediaFromPostDataBg(postData);
-    if (media) {
-      resolvedPosts.push({
-        media,
-        meta: {
-          subreddit: postData.subreddit || sub.name,
-          author: postData.author || "unknown",
-          title: postData.title || "",
-          date: postData.created_utc ? postData.created_utc * 1000 : null,
-        },
-        postId: postData.permalink,
-      });
+    // Aynı site üst üste 3 kez hata verdiyse bu kontrolde onu daha fazla zorlama.
+    const domain = post.crosspost_parent_list?.[0]?.domain || post.domain || "";
+    if (failuresByDomain[domain] >= 3) continue;
+    const meta = {
+      subreddit: post.subreddit || sub.name,
+      author: post.author || "unknown",
+      title: post.title || "",
+      date: post.created_utc ? post.created_utc * 1000 : null,
+    };
+    const { media, transient, error } = await resolveQueuedMedia(post);
+    if (!media) {
+      if (transient) failuresByDomain[domain] = (failuresByDomain[domain] || 0) + 1;
+      // Süresi dolan gönderi iz bırakmadan silinmez: başarısız listesinden yeniden denenebilir.
+      const expired = transient && Date.now() - addedAt > SUB_QUEUE_MAX_AGE_MS;
+      if (!transient || (expired && (await recordFailure({ type: "image", urls: [] }, meta, post.permalink, error, { post })))) finished.push(post.permalink);
+      continue;
     }
-  }
-  if (resolvedPosts.length === 0) return;
-
-  // ÖNEMLİ YENİ ÖZELLİK: Her aboneliğin kendi "Otomatik İndir" anahtarı
-  // var — bu açıksa, yeni bulunan medyayı "bekleyen" listesine koyup
-  // kullanıcının "İndir"e basmasını beklemek yerine HEMEN indiriyoruz.
-  // downloadMedia() zaten global sıradan geçtiği için (bkz. yukarısı),
-  // bu otomatik indirmeler de diğer tüm indirmelerle aynı hız
-  // sınırlamasına (rastgele aralıklı 1-2 saniye) tabi oluyor — Reddit'i
-  // boğma riski yok.
-  if (sub.autoDownload) {
-    log.debug(`${sub.type}:${sub.name} — Otomatik İndir açık, ${resolvedPosts.length} gönderi hemen indiriliyor`);
-    for (const post of resolvedPosts) {
-      try {
-        await downloadMedia(post.media, post.meta, post.postId);
-      } catch (error) {
-        log.warn(`Otomatik indirme başarısız (${post.postId}):`, error?.message || error);
-      }
-    }
-    const prefix = sub.type === "subreddit" ? "r/" : "u/";
-    const lang = await getUiLang();
-    notify(`sub-auto-${sub.id}-${Date.now()}`, {
-      type: "basic",
-      iconUrl: chrome.runtime.getURL("icons/128.png"),
-      title: `${prefix}${sub.name}`,
-      message: tf(lang, "notifAutoDownloaded", { n: resolvedPosts.length }),
+    failuresByDomain[domain] = 0;
+    resolvedPosts.push({
+      media,
+      meta,
+      // Göreli permalink: elle indirme akışıyla aynı biçim, iki sistem birbirini tanısın.
+      postId: post.permalink,
     });
-    return; // "bekleyen" akışına hiç girmiyor, bildirimdeki "İndir" butonuna gerek yok
   }
 
-  // ÖNEMLİ: Bildirimi KAÇIRSANIZ BİLE (ör. bilgisayar kapalıydı, bildirimi
-  // gördünüz ama tıklamadınız), bu gönderiler artık aboneliğin kendisinde
-  // KALICI olarak saklanıyor — panelde "N yeni medya" rozeti ve o kaynağa
-  // özel "İndir" butonu olarak görünüyor.
-  await addPendingPosts(sub.id, resolvedPosts);
-  await refreshExtensionBadge(); // yeni bekleyen medya eklendi, rozeti güncelle
+  if (sub.autoDownload) {
+    if (finished.length) await settleSubscriptionQueue(sub.id, finished);
+    await autoDownloadQueued(sub, resolvedPosts);
+    return;
+  }
+  if (!finished.length && !resolvedPosts.length) return;
+
+  // Bildirimi KAÇIRSANIZ BİLE gönderiler aboneliğin kendisinde kalıcı: panelde
+  // "N yeni medya" rozeti ve "İndir" düğmesi. Sıradan çıkış ve bekleyenlere
+  // ekleme tek yazmada, arada kaybolan gönderi olmaz.
+  await settleSubscriptionQueue(sub.id, [...finished, ...resolvedPosts.map((p) => p.postId)], resolvedPosts);
+  if (resolvedPosts.length === 0) return;
+  await refreshExtensionBadge();
 
   const notificationId = `sub-${sub.id}-${Date.now()}`;
   await savePendingNotification(notificationId, {
@@ -1123,6 +1395,44 @@ async function checkSubscription(sub) {
     message: tf(lang, "notifNewMedia", { n: resolvedPosts.length }),
     buttons: [{ title: t(lang, "notifBtnDownload") }, { title: t(lang, "notifBtnOpenPage") }],
     priority: 2,
+  });
+}
+
+/**
+ * "Otomatik İndir" açık kaynaklar: çözülen gönderiler beklemeden iner (genel
+ * sıradan geçtiği için hız sınırı aynı). Her gönderi inince ya da başarısız
+ * listesine yazılınca sıradan çıkar; tarayıcı arada kapanırsa kalanlar sonraki
+ * kontrolde sürer. Aynı gönderide 3 kez yarım kalınırsa bekleyenlere bırakılır.
+ */
+const AUTO_DOWNLOAD_MAX_TRIES = 3;
+async function autoDownloadQueued(sub, posts) {
+  let downloaded = 0;
+  for (const post of posts) {
+    const tries = await markQueueAttempt(sub.id, post.postId);
+    if (!tries) continue;
+    if (tries > AUTO_DOWNLOAD_MAX_TRIES) {
+      await settleSubscriptionQueue(sub.id, [post.postId], [post]);
+      await refreshExtensionBadge();
+      continue;
+    }
+    let result;
+    try {
+      result = await downloadMedia(post.media, post.meta, post.postId, { skipIfDownloaded: true });
+    } catch (error) {
+      log.warn(`Otomatik indirme başarısız (${post.postId}):`, error?.message || error);
+      result = { ok: false, recorded: error?.recorded };
+    }
+    if (result?.ok || result?.recorded) await settleSubscriptionQueue(sub.id, [post.postId]);
+    if (result?.ok && !result.alreadyDownloaded) downloaded++;
+  }
+  if (!downloaded) return;
+  const prefix = sub.type === "subreddit" ? "r/" : "u/";
+  const lang = await getUiLang();
+  notify(`sub-auto-${sub.id}-${Date.now()}`, {
+    type: "basic",
+    iconUrl: chrome.runtime.getURL("icons/128.png"),
+    title: `${prefix}${sub.name}`,
+    message: tf(lang, "notifAutoDownloaded", { n: downloaded }),
   });
 }
 
@@ -1774,7 +2084,7 @@ async function downloadPendingPostSafely(post) {
     return true;
   }
   try {
-    const result = await downloadMedia(post.media, post.meta, post.postId);
+    const result = await downloadMedia(post.media, post.meta, post.postId, { skipIfDownloaded: true });
     if (result?.ok) return true;
     log.warn("Bekleyen gönderi indirilemedi, listede tutuluyor:", post.postId, result?.error);
   } catch (error) {
@@ -1972,6 +2282,9 @@ async function retryFailedDownloads(ids) {
   const targets = ids ? all.filter((r) => ids.includes(r.id)) : all;
   let succeeded = 0;
   for (const rec of targets) {
+    // Medyası hiç çözülememiş Takip gönderisi: önce yeniden çöz, olmazsa listede kalsın.
+    if (rec.post && !rec.media?.urls?.length) rec.media = (await resolveQueuedMedia(rec.post)).media;
+    if (!rec.media) continue;
     await removeFailedDownload(rec.id); // yeniden başarısız olursa downloadMedia tekrar kaydeder
     try {
       const result = await downloadMedia(rec.media, rec.meta, rec.postId);
@@ -2124,6 +2437,7 @@ async function runApiBulk({ listing, maxPosts = 100 }) {
               date: postData.created_utc ? postData.created_utc * 1000 : null,
             },
             postData.permalink,
+            { skipIfDownloaded: !settings.forceRedownload },
           );
         } catch (error) {
           log.warn("Hızlı mod: indirme hatası:", postData.permalink, error?.message || error);

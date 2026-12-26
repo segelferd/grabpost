@@ -859,7 +859,7 @@ function applyButtonState(button, state) {
  * butonun görselini günceller. Hem tek tıklamada hem toplu indirmede aynı
  * kod yolu kullanılsın diye ayrı bir fonksiyona çıkarıldı.
  */
-async function downloadPostMedia(post, media, button, preResolved) {
+async function downloadPostMedia(post, media, button, preResolved, bulk = false) {
   if (button.dataset.state === "loading") return;
 
   // ÖNEMLİ: Bu gönderi bu oturumda daha önce "medyasız" bulunduysa, tekrar
@@ -893,7 +893,7 @@ async function downloadPostMedia(post, media, button, preResolved) {
   gpLog.debug("Post meta:", meta);
   const postId = findPostPermalink(post);
 
-  const response = await sendBg({ type: "DOWNLOAD_MEDIA", media: resolved, meta, postId }, DOWNLOAD_MESSAGE_TIMEOUT_MS);
+  const response = await sendBg({ type: "DOWNLOAD_MEDIA", media: resolved, meta, postId, bulk }, DOWNLOAD_MESSAGE_TIMEOUT_MS);
   {
     {
       gpLog.debug("Background response:", response);
@@ -963,7 +963,7 @@ function createDownloadButton(post, media, alreadyDownloaded) {
     // (daha önce indirilmiş içeriğe gelince kaydırmayı/indirmeyi kesiyor).
     alreadyDownloaded: !!(permalink && cachedDownloadedIds.has(normalizePostKey(permalink))),
     prepare: () => resolveMediaUrls(post, media),
-    trigger: (pre) => downloadPostMedia(post, media, button, pre),
+    trigger: (pre, bulk) => downloadPostMedia(post, media, button, pre, bulk),
   });
 
   // capture: true -> bu dinleyici, gönderiyi açan görünmez linkin kendi
@@ -1258,7 +1258,7 @@ async function fetchPostMediaByFullname(fullname) {
 }
 
 /** old.reddit için tek bir gönderiyi indirir (tek tık ve toplu indirme ortak kullanır). */
-async function downloadOldRedditPost(thing, fullname, button) {
+async function downloadOldRedditPost(thing, fullname, button, bulk = false) {
   if (button.dataset.state === "loading") return;
   applyOldRedditButtonState(button, "loading");
 
@@ -1288,7 +1288,7 @@ async function downloadOldRedditPost(thing, fullname, button) {
     date: timeEl?.getAttribute("datetime") || null,
   };
 
-  const response = await sendBg({ type: "DOWNLOAD_MEDIA", media: resolved, meta, postId: fullname }, DOWNLOAD_MESSAGE_TIMEOUT_MS);
+  const response = await sendBg({ type: "DOWNLOAD_MEDIA", media: resolved, meta, postId: fullname, bulk }, DOWNLOAD_MESSAGE_TIMEOUT_MS);
   gpLog.debug("(old.reddit) Background response:", response);
   if (response?.ok) {
     button.dataset.count = response.count;
@@ -1371,7 +1371,7 @@ function injectOldRedditButtons() {
       oldReddit: true, // eski Reddit butonu: kendi görünüm fonksiyonu (applyOldRedditButtonState) kullanılır
       subreddit: thing.querySelector("a.subreddit")?.textContent?.trim().replace(/^\/?r\//, "") || "unknown",
       alreadyDownloaded: cachedDownloadedIds.has(normalizePostKey(fullname)),
-      trigger: () => downloadOldRedditPost(thing, fullname, button),
+      trigger: (_pre, bulk) => downloadOldRedditPost(thing, fullname, button, bulk),
     });
 
     button.addEventListener(
@@ -1559,7 +1559,7 @@ async function extractSearchResultMedia(root) {
 }
 
 /** Tek bir arama sonucunu indirir (tek tık ve toplu indirme ortak kullanır). */
-async function downloadSearchResultPost(root, button, preResolved) {
+async function downloadSearchResultPost(root, button, preResolved, bulk = false) {
   if (button.dataset.state === "loading") return;
   applyButtonState(button, "loading");
 
@@ -1573,7 +1573,7 @@ async function downloadSearchResultPost(root, button, preResolved) {
   const meta = { subreddit: resolved.subreddit, author: resolved.author || "unknown", title: resolved.title, date: resolved.date };
 
   const response = await sendBg(
-    { type: "DOWNLOAD_MEDIA", media: { type: resolved.type, urls: resolved.urls, audioUrl: resolved.audioUrl, audioCandidates: resolved.audioCandidates, dashUrl: resolved.dashUrl, hlsUrl: resolved.hlsUrl }, meta, postId: resolved.thingId },
+    { type: "DOWNLOAD_MEDIA", media: { type: resolved.type, urls: resolved.urls, audioUrl: resolved.audioUrl, audioCandidates: resolved.audioCandidates, dashUrl: resolved.dashUrl, hlsUrl: resolved.hlsUrl }, meta, postId: resolved.thingId, bulk },
     DOWNLOAD_MESSAGE_TIMEOUT_MS,
   );
   if (response?.ok) {
@@ -1605,7 +1605,7 @@ function createSearchResultButton(root) {
     root,
     subreddit: getSearchSubredditName(root),
     prepare: () => extractSearchResultMedia(root),
-    trigger: (pre) => downloadSearchResultPost(root, button, pre),
+    trigger: (pre, bulk) => downloadSearchResultPost(root, button, pre, bulk),
   });
 
   button.addEventListener(
@@ -1982,7 +1982,7 @@ async function runBulkDownload() {
         highlightEl.style.outlineOffset = "-3px";
       }
       try {
-        await next.trigger(next.prepared);
+        await next.trigger(next.prepared, true);
       } catch (error) {
         gpLog.warn("Toplu indirmede hata:", error);
       } finally {

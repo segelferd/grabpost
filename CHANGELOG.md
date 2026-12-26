@@ -2,6 +2,11 @@
 
 Her düzeltme kendi sürüm numarasını aldı. En yeni en üstte.
 
+## v1.50.8
+- Takip: ağ, Redgifs ya da Imgur hatası yüzünden medyası alınamayan yeni gönderi artık kaybolmuyor, sonraki kontrollerde 3 gün boyunca yeniden deneniyor, yine olmazsa Geçmiş > Başarısız listesine yazılıyor. İki kontrol arasında 25'ten fazla gönderi gelirse eskileri de okunuyor (kaynak başına her kontrolde en fazla 5 ek sayfa, kalanı sonraki kontrolde sürer; güncellemeden sonraki ilk kontrol eskisi gibi tek sayfadır)
+- İndirme: kesilen ya da iptal edilen indirme, arka plan ya da tarayıcı arada kapansa da "indirildi" olarak kalmıyor; kesilen Başarısız listesine giriyor. Aynı gönderi aynı anda iki yoldan istenirse (bildirim ve panel, elle ve toplu) bir kez iniyor
+- Galeri: bir dosya hata verince kalanlar inmeye devam ediyor; yeniden deneme yalnız eksik dosyaları aynı klasöre ve aynı sıra numarasıyla indiriyor. Yeni izin yok
+
 ## v1.50.7
 - Reddit çerezleri daha dar kapsamda: yalnız www.reddit.com'a gönderilecek çerezler okunuyor (old.reddit.com gibi alt alan adlarına özel olanlar hariç), çerez kuralı yalnız GrabPost'un kendi başlattığı arka plan isteklerine uygulanıyor (önceden Reddit'in kendi arka plan betiğinin isteklerine de uygulanabiliyordu) ve çerez bulunamazsa eski kural siliniyor. Gizlilik sayfası bu davranışı, yerelde tutulan kayıtları ve Imgur gibi bağlantılı siteleri ayrıntılı anlatıyor. 8 konsol günlük satırı kaldırıldı; tools/build-firefox.mjs Windows'ta da çalışıyor. Yeni izin yok
 

@@ -566,6 +566,8 @@ export async function getSubscriptions() {
     lastError: state[item.id]?.lastError ?? null,
     lastCheckedAt: state[item.id]?.lastCheckedAt ?? null,
     pendingPosts: state[item.id]?.pendingPosts ?? [],
+    backfill: state[item.id]?.backfill ?? [], // v1.50.8: yarım kalan geriye dönük taramalar
+    paged: !!state[item.id]?.paged, // v1.50.8: 25'ten eski sayfalar bu kaynakta okunabilir mi
   }));
 }
 
@@ -694,6 +696,63 @@ export function removePendingPosts(id, postIds) {
   });
 }
 
+/**
+ * v1.50.8 TAKİP İŞLEM SIRASI: Yeni gönderiler, "görüldü" işaretiyle
+ * (lastSeenId/lastSeenCreatedUtc) AYNI yazmada kaynağın "queue" alanına
+ * konuyor. Önceden önce işaret ilerliyor, gönderi sonra işleniyordu; arada
+ * hata ya da kapanma olursa gönderi iz bırakmadan kayboluyordu. Gönderi
+ * bekleyenlere geçince, inince ya da başarısız listesine düşünce sıradan çıkar.
+ */
+export function commitSubscriptionScan(id, fields, posts) {
+  return withStorageLock(async () => {
+    const state = await getSubscriptionsState();
+    if (!state[id]) return; // tarama sürerken takipten çıkarılmış
+    const queue = state[id].queue || [];
+    const known = new Set([...queue.map((q) => q.post.permalink), ...(state[id].pendingPosts || []).map((p) => p.postId)]);
+    const fresh = [];
+    for (const post of posts) {
+      if (known.has(post.permalink)) continue;
+      known.add(post.permalink);
+      fresh.push({ post, addedAt: Date.now(), tries: 0 });
+    }
+    state[id] = { ...state[id], ...fields, queue: [...fresh, ...queue] };
+    await chrome.storage.local.set({ subscriptionsState: state });
+  });
+}
+
+export async function getSubscriptionQueue(id) {
+  return (await getSubscriptionsState())[id]?.queue || [];
+}
+
+/** Otomatik indirmeden ÖNCE deneme sayısını yazar (kapanma döngüsü sınırlı kalsın). Yazılamazsa fırlatır. */
+export function markQueueAttempt(id, permalink) {
+  return withStorageLock(async () => {
+    const state = await getSubscriptionsState();
+    const item = state[id]?.queue?.find((q) => q.post.permalink === permalink);
+    if (!item) return 0; // bu arada takipten çıkarılmış
+    item.tries = (item.tries || 0) + 1;
+    await chrome.storage.local.set({ subscriptionsState: state });
+    return item.tries;
+  });
+}
+
+/** Sırası biten gönderileri çıkarır; "pending" verilenleri aynı yazmada bekleyenlere ekler. */
+export function settleSubscriptionQueue(id, permalinks, pending = []) {
+  return withStorageLock(async () => {
+    const state = await getSubscriptionsState();
+    if (!state[id]) return;
+    const done = new Set(permalinks);
+    const existing = state[id].pendingPosts || [];
+    const have = new Set(existing.map((p) => p.postId));
+    state[id] = {
+      ...state[id],
+      queue: (state[id].queue || []).filter((q) => !done.has(q.post.permalink)),
+      pendingPosts: [...existing, ...pending.filter((p) => !have.has(p.postId))],
+    };
+    await chrome.storage.local.set({ subscriptionsState: state });
+  });
+}
+
 /** Bir aboneliğin biriken "yeni medya" listesini temizler (indirildikten sonra). */
 export async function clearPendingPosts(id) {
   return updateSubscription(id, { pendingPosts: [] });
@@ -716,6 +775,14 @@ export function addFailedDownload(record) {
     const { failedDownloads = [] } = await chrome.storage.local.get("failedDownloads");
     // Aynı dosya/gönderi zaten listedeyse yenisiyle değiştir (tekrarlı kayıt olmasın).
     const sameKey = (r) => (r.postId || r.media?.urls?.[0]) === (record.postId || record.media?.urls?.[0]);
+    // v1.50.8: Aynı galerinin ayrı ayrı kesilen dosyaları tek kayıtta birleşsin.
+    const old = record.postId && record.media?.galleryTotal ? failedDownloads.find((r) => sameKey(r) && r.media?.galleryTimestamp === record.media.galleryTimestamp) : null;
+    if (old) {
+      const files = new Map();
+      for (const m of [old.media, record.media]) m.urls.forEach((url, i) => files.set(m.galleryIndexes[i], url));
+      const indexes = [...files.keys()].sort((a, b) => a - b);
+      record = { ...record, media: { ...record.media, urls: indexes.map((i) => files.get(i)), galleryIndexes: indexes } };
+    }
     const next = [{ id: `f-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, timestamp: Date.now(), ...record }, ...failedDownloads.filter((r) => !sameKey(r))];
     await chrome.storage.local.set({ failedDownloads: next.slice(0, FAILED_MAX) });
   });
@@ -737,15 +804,26 @@ export function clearFailedDownloads() {
  * yanlışlıkla "indirildi" sayılıyordu: yeşil rozet çıkıyor, toplu indirme
  * ve Takip onu atlıyor, Geçmiş'te başarılı gibi duruyordu. Bu fonksiyon
  * o kaydı geri alır: indirme kimliğini içeren geçmiş kaydı silinir ve
- * (tek dosyalı gönderilerde) gönderi yeniden indirilebilir hale gelir.
+ * gönderi yeniden indirilebilir hale gelir. v1.50.8: Galeride yalnız kesilen
+ * dosya düşülür; gönderinin inmiş başka dosyası varsa "indirildi" kalır.
  */
-export function undoDownloadRecord(postKey, downloadId) {
+export function undoDownloadRecord(postKey, downloadId, { isGallery = false } = {}) {
   return withStorageLock(async () => {
     const { downloadHistory = [], downloadedCount = 0 } = await chrome.storage.local.get(["downloadHistory", "downloadedCount"]);
-    const nextHistory = downloadHistory.filter((h) => !(h.downloadIds || []).includes(downloadId));
+    let found = false;
+    const sameKey = normalizePostKey(postKey);
+    const nextHistory = downloadHistory.flatMap((h) => {
+      // Kimlik tek başına yetmez: Firefox aynı numarayı başka oturumda yeniden verebiliyor.
+      if (normalizePostKey(h.key) !== sameKey || !(h.downloadIds || []).includes(downloadId)) return [h];
+      found = true;
+      const left = h.downloadIds.filter((x) => x !== downloadId);
+      return left.length ? [{ ...h, downloadIds: left, count: left.length }] : [];
+    });
     const toSet = {};
-    if (nextHistory.length !== downloadHistory.length) toSet.downloadHistory = nextHistory;
-    if (postKey) {
+    if (found) toSet.downloadHistory = nextHistory;
+    const hasOtherFile = nextHistory.some((h) => h.downloadIds?.length && normalizePostKey(h.key) === sameKey);
+    // Geçmiş temizlendiyse galerinin öteki dosyaları bilinemez; işarete dokunma.
+    if (postKey && !hasOtherFile && (found || !isGallery)) {
       const k = downloadedStorageKey(postKey);
       const existing = await chrome.storage.local.get(k);
       if (existing[k]) {
